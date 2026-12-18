@@ -1,12 +1,14 @@
 "use strict";
 const STORE_KEY = "samabaya.v2";
 const seed = () => ({
-  // No sample records: society details are filled in from Settings.
   settings: { society: "", address: "", phone: "", authorized: "" },
   members: [],
   loans: [],
   transactions: [],
   activities: [],
+  usedIds: [],
+  idCounter: 10000000,
+  currencyVersion: "JPY",
 });
 const state = {
   data: null,
@@ -29,6 +31,7 @@ const ui = {
     verification: "রসিদ যাচাই",
     reports: "রিপোর্ট",
     settings: "সেটিংস",
+    activityLog: "কার্যক্রম লগ",
     workspace: "কর্মক্ষেত্র",
     localMode: "ব্রাউজারে সংরক্ষিত",
     overview: "আর্থিক সারসংক্ষেপ",
@@ -93,8 +96,6 @@ const ui = {
     societyName: "সমিতির নাম",
     authorized: "অনুমোদিত ব্যক্তি",
     saveSettings: "সেটিংস সংরক্ষণ",
-    reset: "সব ডেটা মুছুন",
-    resetConfirm: "সব সদস্য, ঋণ ও লেনদেনের তথ্য মুছে যাবে। চালিয়ে যাবেন?",
     receiptNumber: "রসিদ নম্বর",
     transactionId: "লেনদেন আইডি",
     previousBalance: "পূর্বের ব্যালেন্স",
@@ -153,6 +154,7 @@ const ui = {
     verification: "Receipt verification",
     reports: "Reports",
     settings: "Settings",
+    activityLog: "Activity Log",
     workspace: "WORKSPACE",
     localMode: "Saved in this browser",
     overview: "Financial overview",
@@ -218,8 +220,6 @@ const ui = {
     societyName: "Society name",
     authorized: "Authorized person",
     saveSettings: "Save settings",
-    reset: "Delete all data",
-    resetConfirm: "All members, loans and transactions will be deleted. Continue?",
     receiptNumber: "Receipt number",
     transactionId: "Transaction ID",
     previousBalance: "Previous balance",
@@ -279,14 +279,10 @@ const nav = [
   ["transactions", "⇄"],
   ["verification", "⌕"],
   ["reports", "▤"],
+  ["activityLog", "◷"],
 ];
 const t = (k) => ui[state.lang][k] || k;
-const money = (p) =>
-  new Intl.NumberFormat(state.lang === "bn" ? "bn-BD" : "en-BD", {
-    style: "currency",
-    currency: "BDT",
-    maximumFractionDigits: 2,
-  }).format((p || 0) / 100);
+const money = (yen) => `¥${new Intl.NumberFormat(state.lang === "bn" ? "bn-BD" : "en-US", { maximumFractionDigits: 0, minimumFractionDigits: 0 }).format(Number.isFinite(yen) ? Math.round(yen) : 0)}`;
 const dateFmt = (d) =>
   new Intl.DateTimeFormat(state.lang === "bn" ? "bn-BD" : "en-BD", {
     day: "numeric",
@@ -303,6 +299,16 @@ const esc = (s) =>
   );
 const uid = (prefix) =>
   `${prefix}-${crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10)}`;
+function nextFinancialId() {
+  const used = new Set(state.data.usedIds || []);
+  let next = Math.max(10000000, Number(state.data.idCounter) || 10000000);
+  while (next <= 99999999 && used.has(String(next))) next += 1;
+  if (next > 99999999) throw Error("The 8-digit ID sequence is exhausted");
+  const value = String(next);
+  state.data.idCounter = next + 1;
+  state.data.usedIds = [...used, value];
+  return value;
+}
 const now = () => new Date().toISOString();
 const today = () => {
   const n = new Date();
@@ -314,20 +320,57 @@ const typeLabel = (k) =>
   ({
     deposit: t("deposit"),
     withdrawal: t("withdrawal"),
-    disbursement: t("loans"),
+    disbursement: state.lang === "bn" ? "ঋণ বিতরণ" : "Loan disbursement",
     repayment: t("repayment"),
   })[k] || k;
 function load() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (
-      saved &&
-      Array.isArray(saved.members) &&
-      Array.isArray(saved.transactions)
-    )
-      return saved;
-  } catch {}
-  return seed();
+    if (!saved || !Array.isArray(saved.members) || !Array.isArray(saved.transactions)) return seed();
+    saved.loans = Array.isArray(saved.loans) ? saved.loans : [];
+    saved.activities = Array.isArray(saved.activities) ? saved.activities : [];
+    saved.settings = { ...seed().settings, ...(saved.settings || {}) };
+    saved.usedIds = Array.isArray(saved.usedIds) ? saved.usedIds : [];
+    saved.idCounter = Number(saved.idCounter) || 10000000;
+    if (saved.currencyVersion !== "JPY") {
+      for (const tx of saved.transactions) {
+        tx.legacyAmountPaisa = tx.amount;
+        tx.amount = Math.round((Number(tx.amount) || 0) / 100);
+        if (tx.previousBalance != null) { tx.legacyPreviousBalancePaisa = tx.previousBalance; tx.previousBalance = Math.round(tx.previousBalance / 100); }
+        if (tx.newBalance != null) { tx.legacyNewBalancePaisa = tx.newBalance; tx.newBalance = Math.round(tx.newBalance / 100); }
+      }
+      for (const loan of saved.loans) {
+        loan.legacyOriginalPaisa = loan.original;
+        loan.original = Math.round((Number(loan.original) || 0) / 100);
+        loan.legacyRepaidPaisa = loan.repaid;
+        loan.legacyRemainingPaisa = loan.remaining;
+        loan.repaid = Math.round((Number(loan.repaid) || 0) / 100);
+        loan.remaining = Math.max(0, loan.original - loan.repaid);
+      }
+      saved.currencyVersion = "JPY";
+    }
+    const used = new Set(saved.usedIds.map(String));
+    const allocate = () => {
+      let value = Math.max(10000000, saved.idCounter);
+      while (value <= 99999999 && used.has(String(value))) value += 1;
+      if (value > 99999999) throw Error("The 8-digit ID sequence is exhausted");
+      saved.idCounter = value + 1;
+      used.add(String(value));
+      return String(value);
+    };
+    for (const tx of saved.transactions) {
+      if (!/^\d{8}$/.test(String(tx.id || ""))) { tx.legacyId = tx.id; tx.id = allocate(); }
+      else used.add(String(tx.id));
+      if (!/^\d{8}$/.test(String(tx.receipt || ""))) { tx.legacyReceipt = tx.receipt; tx.receipt = allocate(); }
+      else used.add(String(tx.receipt));
+      tx.voided = Boolean(tx.voided);
+    }
+    saved.usedIds = [...used];
+    saved.activities = saved.activities.map((a) => typeof a === "string" ? { id: uid("ACT"), actionType: "legacy", description: a, label: a, at: now(), actor: "Admin" } : a);
+    return saved;
+  } catch {
+    return seed();
+  }
 }
 function save() {
   try {
@@ -341,35 +384,31 @@ function member(id) {
 }
 function accountBalance(id) {
   return state.data.transactions
-    .filter(
-      (x) => x.memberId === id && ["deposit", "withdrawal"].includes(x.type),
-    )
-    .reduce((b, x) => b + (x.type === "deposit" ? x.amount : -x.amount), 0);
+    .filter((x) => !x.voided && x.memberId === id && ["deposit", "withdrawal", "disbursement"].includes(x.type))
+    .reduce((b, x) => b + (["deposit", "disbursement"].includes(x.type) ? x.amount : -x.amount), 0);
 }
 function cashBalance() {
-  return state.data.transactions.reduce(
-    (b, x) =>
-      b +
-      ({
-        deposit: x.amount,
-        withdrawal: -x.amount,
-        disbursement: -x.amount,
-        repayment: x.amount,
-      }[x.type] || 0),
-    0,
-  );
+  return state.data.transactions.reduce((b, x) => b + (!x.voided ? ({ deposit: x.amount, withdrawal: -x.amount, disbursement: -x.amount, repayment: x.amount }[x.type] || 0) : 0), 0);
 }
 function outstanding() {
-  return state.data.loans.reduce((s, l) => s + l.remaining, 0);
+  return state.data.loans.reduce((s, l) => s + (l.voided ? 0 : l.remaining), 0);
 }
 function totalType(type) {
   return state.data.transactions
-    .filter((x) => x.type === type)
+    .filter((x) => !x.voided && x.type === type)
     .reduce((s, x) => s + x.amount, 0);
 }
-function addActivity(label) {
-  state.data.activities.unshift({ label, at: now() });
-  state.data.activities = state.data.activities.slice(0, 20);
+function addActivity(description, details = {}) {
+  const activity = {
+    id: uid("ACT"), actionType: details.actionType || "admin_action",
+    description, label: description, memberId: details.memberId || null,
+    memberName: details.memberName || (details.memberId ? member(details.memberId)?.name : "") || "",
+    account: details.account || "", transactionId: details.transactionId || "",
+    previous: details.previous ?? null, next: details.next ?? null,
+    actor: "Admin", at: now(),
+  };
+  state.data.activities.unshift(activity);
+  return activity;
 }
 function postTransaction({
   memberId,
@@ -396,8 +435,8 @@ function postTransaction({
     loan.status = loan.remaining === 0 ? "completed" : "active";
   }
   const tx = {
-    id: uid("TX"),
-    receipt: uid("RCPT"),
+    id: nextFinancialId(),
+    receipt: nextFinancialId(),
     verificationId: uid("VRF"),
     memberId,
     type,
@@ -406,15 +445,15 @@ function postTransaction({
     date,
     createdAt: now(),
     loanId,
-    previousBalance: ["deposit", "withdrawal"].includes(type)
+    previousBalance: ["deposit", "withdrawal", "disbursement"].includes(type)
       ? accountBalance(memberId)
       : null,
-    newBalance: ["deposit", "withdrawal"].includes(type)
-      ? accountBalance(memberId) + (type === "deposit" ? amount : -amount)
+    newBalance: ["deposit", "withdrawal", "disbursement"].includes(type)
+      ? accountBalance(memberId) + (type === "withdrawal" ? -amount : amount)
       : null,
   };
   state.data.transactions.unshift(tx);
-  addActivity(`${typeLabel(type)} · ${m.name} · ${money(amount)}`);
+  addActivity(`${type === "disbursement" ? "Loan Disbursement Credit" : typeLabel(type)} · ${m.name} · ${money(amount)}`, { actionType: type, memberId, account: m.account, transactionId: tx.id });
   save();
   return tx;
 }
@@ -461,7 +500,7 @@ function txRows(rows) {
   return rows
     .map(
       (x) =>
-        `<tr><td>${dateFmt(x.date)}</td><td><span class="clickable" data-receipt="${esc(x.id)}">${esc(x.id.slice(-10).toUpperCase())}</span></td><td>${personCell(member(x.memberId) || { name: "Unknown", phone: "" })}</td><td>${badge(x.type)}</td><td class="${["deposit", "repayment"].includes(x.type) ? "amount-positive" : "amount-negative"}">${["deposit", "repayment"].includes(x.type) ? "+" : "−"} ${money(x.amount)}</td><td>${esc(x.notes || "—")}</td><td><button class="btn" data-receipt="${esc(x.id)}">${t("view")}</button></td></tr>`,
+        `<tr class="${x.voided ? "transaction-voided" : ""}"><td>${dateFmt(x.date)}</td><td><span class="clickable" data-receipt="${esc(x.id)}">${esc(x.id)}</span></td><td>${personCell(member(x.memberId) || { name: "Unknown", phone: "" })}</td><td>${badge(x.type)} ${x.voided ? `<span class="badge voided-label">${state.lang === "bn" ? "বাতিল" : "VOIDED"}</span>` : ""}</td><td class="${["deposit", "repayment", "disbursement"].includes(x.type) ? "amount-positive" : "amount-negative"}">${["deposit", "repayment", "disbursement"].includes(x.type) ? "+" : "−"} ${money(x.amount)}</td><td>${esc(x.notes || "—")}</td><td><button class="btn" data-receipt="${esc(x.id)}">${t("view")}</button> ${!x.voided ? `<button class="btn btn-danger" data-void="${esc(x.id)}">${state.lang === "bn" ? "বাতিল" : "Void"}</button>` : ""}</td></tr>`,
     )
     .join("");
 }
@@ -478,8 +517,8 @@ function chart(types) {
       state.data.transactions
         .filter(
           (x) =>
-            x.type === type &&
-            new Date(x.date + "T00:00:00").getMonth() === d.getMonth() &&
+          !x.voided && x.type === type &&
+          new Date(x.date + "T00:00:00").getMonth() === d.getMonth() &&
             new Date(x.date + "T00:00:00").getFullYear() === d.getFullYear(),
         )
         .reduce((s, x) => s + x.amount, 0),
@@ -542,7 +581,7 @@ function dashboard() {
       "◷",
       `${state.data.loans.filter((l) => l.remaining > 0).length} ${t("activeLoans")}`,
     ],
-    [t("cash"), money(cashBalance()), "৳", t("financialOverview")],
+    [t("cash"), money(cashBalance()), "¥", t("financialOverview")],
   ];
   const ratio = state.data.members.length
     ? Math.round(
@@ -551,7 +590,7 @@ function dashboard() {
           100,
       )
     : 0;
-  return `${heading(t("dashboard"), new Intl.DateTimeFormat(state.lang === "bn" ? "bn-BD" : "en-BD", { dateStyle: "full" }).format(new Date()))}<div class="quick-actions"><button class="action-card deposit" data-action="deposit"><span><strong>${t("cashDeposit")}</strong><small>${state.lang === "bn" ? "সদস্যের সঞ্চয় হিসাবে অর্থ যোগ করুন" : "Add funds to a member savings account"}</small></span><span class="action-symbol">＋</span></button><button class="action-card withdraw" data-action="withdrawal"><span><strong>${t("cashWithdrawal")}</strong><small>${state.lang === "bn" ? "সদস্যের সঞ্চয় থেকে উত্তোলন" : "Withdraw funds from member savings"}</small></span><span class="action-symbol">↗</span></button></div>${setupNotice()}<div class="section-label">${t("overview")}</div>${metrics(vals)}<div class="dashboard-grid"><section class="panel"><div class="panel-head"><div><h2>${t("monthlyFlow")}</h2><div class="chart-legend"><span><i class="legend-dot" style="background:#247d68"></i>${t("deposit")}</span><span><i class="legend-dot" style="background:#c8dbe3"></i>${t("withdrawal")}</span></div></div><small>6 ${state.lang === "bn" ? "মাস" : "months"}</small></div>${chart(["deposit", "withdrawal"])}</section><section class="panel"><div class="panel-head"><h2>${t("financialOverview")}</h2><small>BDT</small></div><div class="overview-list">${[
+  return `${heading(t("dashboard"), new Intl.DateTimeFormat(state.lang === "bn" ? "bn-BD" : "en-BD", { dateStyle: "full" }).format(new Date()))}<div class="quick-actions"><button class="action-card deposit" data-action="deposit"><span><strong>${t("cashDeposit")}</strong><small>${state.lang === "bn" ? "সদস্যের সঞ্চয় হিসাবে অর্থ যোগ করুন" : "Add funds to a member savings account"}</small></span><span class="action-symbol">＋</span></button><button class="action-card withdraw" data-action="withdrawal"><span><strong>${t("cashWithdrawal")}</strong><small>${state.lang === "bn" ? "সদস্যের সঞ্চয় থেকে উত্তোলন" : "Withdraw funds from member savings"}</small></span><span class="action-symbol">↗</span></button></div>${setupNotice()}<div class="section-label">${t("overview")}</div>${metrics(vals)}<div class="dashboard-grid"><section class="panel"><div class="panel-head"><div><h2>${t("monthlyFlow")}</h2><div class="chart-legend"><span><i class="legend-dot" style="background:#247d68"></i>${t("deposit")}</span><span><i class="legend-dot" style="background:#c8dbe3"></i>${t("withdrawal")}</span></div></div><small>6 ${state.lang === "bn" ? "মাস" : "months"}</small></div>${chart(["deposit", "withdrawal"])}</section><section class="panel"><div class="panel-head"><h2>${t("financialOverview")}</h2><small>JPY</small></div><div class="overview-list">${[
     [t("savings"), savings, "#238366"],
     [t("loanPortfolio"), loans, "#244c68"],
     [t("loanRepayments"), repaid, "#78a7bb"],
@@ -577,7 +616,7 @@ function membersPage() {
   const q = state.search.toLowerCase();
   const rows = state.data.members.filter(
     (m) =>
-      (m.name.toLowerCase().includes(q) ||
+      !m.deletedAt && (m.name.toLowerCase().includes(q) ||
         m.account.toLowerCase().includes(q)) &&
       (state.filter === "all" ||
         (state.filter === "active" ? m.active : !m.active)),
@@ -604,10 +643,10 @@ function membersPage() {
         t("active"),
       ],
     ],
-  )}<section class="panel table-panel"><div class="table-toolbar"><h2>${t("memberList")}</h2><div class="toolbar-group"><input class="search" id="member-search" placeholder="${t("search")}" value="${esc(state.search)}"><select id="member-filter"><option value="all">${t("all")}</option><option value="active" ${state.filter === "active" ? "selected" : ""}>${t("active")}</option><option value="inactive" ${state.filter === "inactive" ? "selected" : ""}>${t("inactive")}</option></select></div></div><div class="table-wrap"><table><thead><tr><th>${t("account")}</th><th>${t("name")}</th><th>${t("phone")}</th><th>${t("address")}</th><th>${t("balance")}</th><th>${t("joined")}</th><th>${t("status")}</th><th>${t("actions")}</th></tr></thead><tbody>${rows.map((m) => `<tr><td><strong>${esc(m.account)}</strong></td><td><span class="clickable" data-member="${esc(m.id)}">${personCell(m)}</span></td><td>${esc(m.phone || "—")}</td><td>${esc(m.address || "—")}</td><td>${money(accountBalance(m.id))}</td><td>${dateFmt(m.joined)}</td><td><span class="badge">${m.eligible ? t("eligible") : t("notEligible")}</span></td><td><button class="btn" data-member="${esc(m.id)}">${t("view")}</button></td></tr>`).join("") || `<tr><td colspan="8"><div class="empty-state">${t("noData")}</div></td></tr>`}</tbody></table></div></section>`;
+  )}<section class="panel table-panel"><div class="table-toolbar"><h2>${t("memberList")}</h2><div class="toolbar-group"><input class="search" id="member-search" placeholder="${t("search")}" value="${esc(state.search)}"><select id="member-filter"><option value="all">${t("all")}</option><option value="active" ${state.filter === "active" ? "selected" : ""}>${t("active")}</option><option value="inactive" ${state.filter === "inactive" ? "selected" : ""}>${t("inactive")}</option></select></div></div><div class="table-wrap"><table><thead><tr><th>${t("account")}</th><th>${t("name")}</th><th>${t("phone")}</th><th>${t("address")}</th><th>${t("balance")}</th><th>${t("joined")}</th><th>${t("status")}</th><th>${t("actions")}</th></tr></thead><tbody>${rows.map((m) => `<tr><td><strong>${esc(m.account)}</strong></td><td><span class="clickable" data-member="${esc(m.id)}">${personCell(m)}</span></td><td>${esc(m.phone || "—")}</td><td>${esc(m.address || "—")}</td><td>${money(accountBalance(m.id))}</td><td>${dateFmt(m.joined)}</td><td><span class="badge">${m.eligible ? t("eligible") : t("notEligible")}</span></td><td><button class="btn" data-member="${esc(m.id)}">${t("view")}</button><button class="btn btn-danger" data-delete-member="${esc(m.id)}">${state.lang === "bn" ? "মুছুন" : "Delete"}</button></td></tr>`).join("") || `<tr><td colspan="8"><div class="empty-state">${t("noData")}</div></td></tr>`}</tbody></table></div></section>`;
 }
 function loansPage() {
-  const active = state.data.loans.filter((l) => l.remaining > 0);
+  const active = state.data.loans.filter((l) => !l.voided && l.remaining > 0);
   return `${heading(t("loans"), t("loanPortfolio"), `<button class="btn btn-primary" data-action="disbursement">＋ ${t("loanTitle")}</button>`)}${metrics(
     [
       [
@@ -625,7 +664,20 @@ function loansPage() {
         `${state.data.loans.length} ${t("loanTable")}`,
       ],
     ],
-  )}<section class="panel table-panel"><div class="table-toolbar"><h2>${t("loanTable")}</h2><span class="helper">${state.lang === "bn" ? "সুদ ও অতিরিক্ত ফি নেই" : "Interest-free principal only"}</span></div><div class="table-wrap"><table><thead><tr><th>${t("loan")}</th><th>${t("member")}</th><th>${t("original")}</th><th>${t("previouslyRepaid")}</th><th>${t("remaining")}</th><th>${t("date")}</th><th>${t("status")}</th><th>${t("actions")}</th></tr></thead><tbody>${state.data.loans.map((l) => `<tr><td>${esc(l.id.slice(-10).toUpperCase())}</td><td>${personCell(member(l.memberId) || { name: "Unknown", phone: "" })}</td><td>${money(l.original)}</td><td>${money(l.repaid)}</td><td>${money(l.remaining)}</td><td>${dateFmt(l.date)}</td><td><span class="badge ${l.remaining ? "" : "repayment"}">${l.remaining ? t("active") : t("completedLoans")}</span></td><td>${l.remaining ? `<button class="btn" data-repay="${esc(l.id)}">${t("repayment")}</button>` : "—"}</td></tr>`).join("") || `<tr><td colspan="8"><div class="empty-state">${t("noData")}</div></td></tr>`}</tbody></table></div></section>`;
+  )}<section class="panel table-panel"><div class="table-toolbar"><h2>${t("loanTable")}</h2><span class="helper">${state.lang === "bn" ? "সুদ ও অতিরিক্ত ফি নেই" : "Interest-free principal only"}</span></div><div class="table-wrap"><table><thead><tr><th>${t("loan")}</th><th>${t("member")}</th><th>${t("original")}</th><th>${t("previouslyRepaid")}</th><th>${t("remaining")}</th><th>${t("date")}</th><th>${t("status")}</th><th>${t("actions")}</th></tr></thead><tbody>${state.data.loans.map((l) => `<tr><td>${esc(l.id.slice(-10).toUpperCase())}</td><td>${personCell(member(l.memberId) || { name: "Unknown", phone: "" })}</td><td>${money(l.original)}</td><td>${money(l.repaid)}</td><td>${money(l.remaining)}</td><td>${dateFmt(l.date)}</td><td><span class="badge ${l.voided ? "voided-label" : l.remaining ? "" : "repayment"}">${l.voided ? (state.lang === "bn" ? "বাতিল" : "VOIDED") : l.remaining ? t("active") : t("completedLoans")}</span></td><td>${!l.voided && l.remaining ? `<button class="btn" data-repay="${esc(l.id)}">${t("repayment")}</button>` : "—"}</td></tr>`).join("") || `<tr><td colspan="8"><div class="empty-state">${t("noData")}</div></td></tr>`}</tbody></table></div></section>`;
+}
+function activityLogPage() {
+  const q = (state.activitySearch || "").toLowerCase();
+  const type = state.activityType || "all";
+  const from = state.activityFrom || "";
+  const to = state.activityTo || "";
+  const rows = state.data.activities.filter((a) => {
+    const memberInfo = a.memberId ? member(a.memberId) : null;
+    const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(a.at));
+    return (type === "all" || a.actionType === type) && (!from || day >= from) && (!to || day <= to) && (!q || `${a.description} ${a.account} ${a.transactionId} ${memberInfo?.name || ""} ${a.actor}`.toLowerCase().includes(q));
+  });
+  const jst = (value) => new Intl.DateTimeFormat(state.lang === "bn" ? "bn-BD" : "en-GB", { timeZone: "Asia/Tokyo", year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(new Date(value));
+  return `${heading(t("activityLog"), state.lang === "bn" ? "প্রশাসনিক কার্যক্রমের অপরিবর্তনীয় স্থানীয় ইতিহাস" : "Read-only administrative history · Japan Standard Time (UTC+09:00)")}<section class="panel table-panel"><div class="table-toolbar"><h2>${state.lang === "bn" ? "কার্যক্রমের ইতিহাস" : "Activity history"}</h2><div class="toolbar-group"><input class="search" id="activity-search" aria-label="Search activity" placeholder="${state.lang === "bn" ? "কার্যক্রম খুঁজুন" : "Search activity"}" value="${esc(state.activitySearch || "")}"><select id="activity-type" aria-label="Filter activity type"><option value="all">${t("allTypes")}</option>${[...new Set(state.data.activities.map((a) => a.actionType || "admin_action"))].map((v) => `<option value="${esc(v)}" ${v === type ? "selected" : ""}>${esc(v.replaceAll("_", " "))}</option>`).join("")}</select><input id="activity-from" aria-label="From date" type="date" value="${esc(from)}"><input id="activity-to" aria-label="To date" type="date" value="${esc(to)}"></div></div><div class="table-wrap"><table><thead><tr><th>${state.lang === "bn" ? "কার্যক্রম আইডি" : "Activity ID"}</th><th>${t("type")}</th><th>${state.lang === "bn" ? "বিবরণ" : "Description"}</th><th>${t("member")}</th><th>${t("account")}</th><th>${t("transactionId")}</th><th>${state.lang === "bn" ? "আগে / পরে" : "Previous / new"}</th><th>${state.lang === "bn" ? "প্রশাসক" : "Admin"}</th><th>${state.lang === "bn" ? "তারিখ ও সময় (JST)" : "Timestamp (JST)"}</th></tr></thead><tbody>${rows.map((a) => `<tr class="${a.actionType === "transaction_reversal" || a.actionType === "record_deletion" ? "activity-important" : ""}"><td>${esc(a.id || "—")}</td><td>${esc((a.actionType || "admin_action").replaceAll("_", " "))}</td><td>${esc(a.description || a.label || "—")}</td><td>${esc(member(a.memberId)?.name || a.memberName || "—")}</td><td>${esc(a.account || "—")}</td><td>${esc(a.transactionId || "—")}</td><td>${esc([a.previous, a.next].filter((v) => v != null).map((v) => typeof v === "string" ? v : JSON.stringify(v)).join(" → ") || "—")}</td><td>${esc(a.actor || "Admin")}</td><td>${esc(jst(a.at))}</td></tr>`).join("") || `<tr><td colspan="9"><div class="empty-state">${t("noData")}</div></td></tr>`}</tbody></table></div><p class="helper">${state.lang === "bn" ? "এই পর্দায় কার্যক্রম লগ সম্পাদনা বা মুছে ফেলার কোনো সুবিধা নেই।" : "Activity entries are read-only in this interface; there are no edit, delete, clear, or reset controls."}</p></section>`;
 }
 function transactionsPage() {
   const q = state.search.toLowerCase();
@@ -650,14 +702,14 @@ function reportsPage() {
   ]
     .map(
       ([name, key]) =>
-        `<article class="report-card"><h3>${esc(name)}</h3><p>${esc(t("reportSubtitle"))}</p><strong>${key === "outstanding" ? money(outstanding()) : money(key === "transactions" ? state.data.transactions.reduce((s, x) => s + x.amount, 0) : totalType(key))}</strong></article>`,
+        `<article class="report-card"><h3>${esc(name)}</h3><p>${esc(t("reportSubtitle"))}</p><strong>${key === "outstanding" ? money(outstanding()) : money(key === "transactions" ? state.data.transactions.filter((x) => !x.voided).reduce((s, x) => s + x.amount, 0) : totalType(key))}</strong></article>`,
     )
     .join(
       "",
     )}</div><section class="panel" style="margin-top:15px"><div class="panel-head"><h2>${t("recentTransactions")}</h2><button class="btn" id="export-csv">${state.lang === "bn" ? "CSV ডাউনলোড" : "Download CSV"}</button></div><p class="helper">${state.lang === "bn" ? "রিপোর্টের অঙ্ক স্থানীয় লেজার থেকে গণনা করা হয়েছে।" : "Report totals are calculated from the local ledger."}</p></section>${txTable(state.data.transactions, t("transactionsTitle"))}`;
 }
 function verificationPage() {
-  return `${heading(t("verifyTitle"), t("verifyDesc"))}<section class="panel"><h2>${t("verifyTitle")}</h2><p class="helper">${state.lang === "bn" ? "এই সংস্করণে QR ক্যামেরা স্ক্যানার বা QR ইমেজ আপলোড নেই। রসিদের তথ্য এখানে যাচাই করুন।" : "Camera QR scanning and QR-image upload are not included in this version. Verify an existing local receipt record below."}</p><form id="verify-form" class="setting-form"><div class="field"><label>${t("receiptNumber")} / ${t("transactionId")}</label><input class="field-input" name="receipt" required placeholder="RCPT-… or TX-…"></div><button class="btn btn-primary" type="submit">${t("verify")}</button></form><div id="verify-result"></div></section><section class="panel" style="margin-top:14px"><h2>${state.lang === "bn" ? "সাম্প্রতিক রসিদ" : "Recent receipts"}</h2><div class="table-wrap"><table><thead><tr><th>${t("receiptNumber")}</th><th>${t("member")}</th><th>${t("type")}</th><th>${t("amount")}</th><th>${t("actions")}</th></tr></thead><tbody>${
+  return `${heading(t("verifyTitle"), t("verifyDesc"))}<section class="panel"><h2>${t("verifyTitle")}</h2><p class="helper">${state.lang === "bn" ? "এই সংস্করণে QR ক্যামেরা স্ক্যানার বা QR ইমেজ আপলোড নেই। রসিদের তথ্য এখানে যাচাই করুন।" : "Camera QR scanning and QR-image upload are not included in this version. Verify an existing local receipt record below."}</p><form id="verify-form" class="setting-form"><div class="field"><label>${t("receiptNumber")} / ${t("transactionId")}</label><input class="field-input" name="receipt" required placeholder="8-digit receipt or transaction ID"></div><button class="btn btn-primary" type="submit">${t("verify")}</button></form><div id="verify-result"></div></section><section class="panel" style="margin-top:14px"><h2>${state.lang === "bn" ? "সাম্প্রতিক রসিদ" : "Recent receipts"}</h2><div class="table-wrap"><table><thead><tr><th>${t("receiptNumber")}</th><th>${t("member")}</th><th>${t("type")}</th><th>${t("amount")}</th><th>${t("actions")}</th></tr></thead><tbody>${
     state.data.transactions
       .slice(0, 8)
       .map(
@@ -670,43 +722,21 @@ function verificationPage() {
 }
 function settingsPage() {
   const s = state.data.settings;
-  return `${heading(t("settingsTitle"), t("localMode"))}<div class="settings-grid"><section class="panel"><h2>${t("settingsTitle")}</h2><form id="settings-form" class="setting-form"><div class="field"><label>${t("societyName")}</label><input class="field-input" name="society" value="${esc(s.society)}" placeholder="${t("placeholderName")}" required></div><div class="field"><label>${t("address")}</label><input class="field-input" name="address" value="${esc(s.address)}" placeholder="—"></div><div class="field"><label>${t("phone")}</label><input class="field-input" name="phone" value="${esc(s.phone)}" placeholder="—"></div><div class="field"><label>${t("authorized")}</label><input class="field-input" name="authorized" value="${esc(s.authorized)}" placeholder="—"></div><button class="btn btn-primary" type="submit">${t("saveSettings")}</button></form></section><section class="panel"><h2>${state.lang === "bn" ? "ডেটা ও সীমাবদ্ধতা" : "Data & limitations"}</h2><p class="helper">${state.lang === "bn" ? "ডেটা শুধু এই ব্রাউজারে সংরক্ষিত থাকে। ব্রাউজারের ডেটা মুছলে তথ্য হারাতে পারে, তাই নিয়মিত CSV রিপোর্ট ডাউনলোড করে রাখুন।" : "Data is stored only in this browser. Clearing browser data erases it, so download CSV reports regularly."}</p><button class="btn btn-danger" id="reset-data">${t("reset")}</button></section></div>`;
+  return `${heading(t("settingsTitle"), t("localMode"))}<div class="settings-grid"><section class="panel"><h2>${t("settingsTitle")}</h2><form id="settings-form" class="setting-form"><div class="field"><label for="society-name">${t("societyName")}</label><input class="field-input" id="society-name" name="society" value="${esc(s.society)}" placeholder="${t("placeholderName")}" required></div><div class="field"><label>${t("address")}</label><input class="field-input" name="address" value="${esc(s.address)}" placeholder="—"></div><div class="field"><label>${t("phone")}</label><input class="field-input" name="phone" value="${esc(s.phone)}" placeholder="—"></div><div class="field"><label>${t("authorized")}</label><input class="field-input" name="authorized" value="${esc(s.authorized)}" placeholder="—"></div><button class="btn btn-primary" type="submit">${t("saveSettings")}</button></form></section></div>`;
 }
 function profilePage() {
   const m = member(state.memberId);
   if (!m) return membersPage();
   const rows = state.data.transactions.filter((x) => x.memberId === m.id);
-  return `${heading(t("memberProfile"), m.account, `<button class="btn" data-action="deposit" data-member-id="${esc(m.id)}">＋ ${t("cashDeposit")}</button><button class="btn" data-action="withdrawal" data-member-id="${esc(m.id)}">− ${t("cashWithdrawal")}</button>`)}${metrics(
+  return `${heading(t("memberProfile"), m.account, `<button class="btn btn-primary" data-statement="${esc(m.id)}">${state.lang === "bn" ? "স্টেটমেন্ট ডাউনলোড" : "Download Statement"}</button><button class="btn" data-action="deposit" data-member-id="${esc(m.id)}">＋ ${t("cashDeposit")}</button><button class="btn" data-action="withdrawal" data-member-id="${esc(m.id)}">− ${t("cashWithdrawal")}</button>`)}${metrics(
     [
       [t("balance"), money(accountBalance(m.id)), "◉", m.account],
-      [
-        t("eligible"),
-        m.eligible ? t("eligible") : t("notEligible"),
-        "✓",
-        t("loanEligibility"),
-      ],
-      [
-        t("cashDeposit"),
-        money(
-          rows
-            .filter((x) => x.type === "deposit")
-            .reduce((s, x) => s + x.amount, 0),
-        ),
-        "＋",
-        t("transactions"),
-      ],
-      [
-        t("cashWithdrawal"),
-        money(
-          rows
-            .filter((x) => x.type === "withdrawal")
-            .reduce((s, x) => s + x.amount, 0),
-        ),
-        "−",
-        t("transactions"),
-      ],
+      [t("eligible"), m.eligible ? t("eligible") : t("notEligible"), "✓", t("loanEligibility")],
+      [t("cashDeposit"), money(rows.filter((x) => !x.voided && x.type === "deposit").reduce((s, x) => s + x.amount, 0)), "＋", t("transactions")],
+      [t("cashWithdrawal"), money(rows.filter((x) => !x.voided && x.type === "withdrawal").reduce((s, x) => s + x.amount, 0)), "−", t("transactions")],
+      [state.lang === "bn" ? "ঋণ জমা" : "Loan disbursement credits", money(rows.filter((x) => !x.voided && x.type === "disbursement").reduce((s, x) => s + x.amount, 0)), "¥", t("loans")],
     ],
-  )}<section class="panel"><div class="panel-head"><h2>${esc(m.name)}</h2><span class="heading-actions"><button class="btn" data-eligibility="${esc(m.id)}">${m.eligible ? t("makeIneligible") : t("makeEligible")}</button><button class="btn" data-active="${esc(m.id)}">${m.active ? t("deactivate") : t("activate")}</button></span></div><div class="receipt-details"><div><span>${t("account")}</span><strong>${esc(m.account)}</strong></div><div><span>${t("phone")}</span><strong>${esc(m.phone || "—")}</strong></div><div><span>${t("address")}</span><strong>${esc(m.address || "—")}</strong></div><div><span>${t("joined")}</span><strong>${dateFmt(m.joined)}</strong></div></div></section><div style="margin-top:15px">${txTable(rows, t("transactionsTitle"))}</div>`;
+  )}<section class="panel"><div class="panel-head"><h2>${esc(m.name)}</h2><span class="heading-actions"><button class="btn" data-eligibility="${esc(m.id)}">${m.eligible ? t("makeIneligible") : t("makeEligible")}</button><button class="btn" data-active="${esc(m.id)}">${m.active ? t("deactivate") : t("activate")}</button><button class="btn btn-danger" data-delete-member="${esc(m.id)}">${state.lang === "bn" ? "সদস্য মুছুন" : "Delete member"}</button></span></div><div class="receipt-details"><div><span>${t("account")}</span><strong>${esc(m.account)}</strong></div><div><span>${t("phone")}</span><strong>${esc(m.phone || "—")}</strong></div><div><span>${t("address")}</span><strong>${esc(m.address || "—")}</strong></div><div><span>${t("joined")}</span><strong>${dateFmt(m.joined)}</strong></div></div></section><div style="margin-top:15px">${txTable(rows, t("transactionsTitle"))}</div>`;
 }
 function typePage(type) {
   const rows = state.data.transactions.filter((x) => x.type === type);
@@ -734,6 +764,7 @@ function render() {
     loans: loansPage,
     transactions: transactionsPage,
     reports: reportsPage,
+    activityLog: activityLogPage,
     verification: verificationPage,
     settings: settingsPage,
     deposit: () => typePage("deposit"),
@@ -828,7 +859,7 @@ function openDialog(action, memberId = null) {
                   ? `<select id="f-${name}" name="${name}" required>${state.lang === "bn" ? "<option>নগদ</option><option>ব্যাংক ট্রান্সফার</option><option>মোবাইল ফিনান্সিয়াল সার্ভিস</option>" : "<option>Cash</option><option>Bank transfer</option><option>Mobile financial service</option>"}</select>`
                   : type === "textarea"
                     ? `<textarea id="f-${name}" name="${name}" maxlength="300"></textarea>`
-                    : `<input class="field-input" id="f-${name}" name="${name}" type="${type}" ${type === "number" ? 'min="0.01" step="0.01"' : ""} ${required ? "required" : ""} ${type === "date" ? 'value="' + today() + '"' : ""}>`
+                    : `<input class="field-input" id="f-${name}" name="${name}" type="${type}" ${type === "number" ? 'min="1" step="1" inputmode="numeric"' : ""} ${required ? "required" : ""} ${type === "date" ? 'value="' + today() + '"' : ""}>`
           }</div>`,
       )
       .join(
@@ -838,15 +869,10 @@ function openDialog(action, memberId = null) {
   document.querySelector("#form-cancel").onclick = closeDialog;
   document.querySelector("#entry-form").addEventListener("submit", submitEntry);
 }
-function amountPaisa(v) {
+function amountYen(v) {
   const n = Number(v);
-  if (
-    !Number.isFinite(n) ||
-    n <= 0 ||
-    !Number.isSafeInteger(Math.round(n * 100))
-  )
-    throw Error(t("positive"));
-  return Math.round(n * 100);
+  if (!Number.isSafeInteger(n) || n <= 0) throw Error(t("positive"));
+  return n;
 }
 let lastFocus = null;
 function openOverlay() {
@@ -860,6 +886,26 @@ function closeDialog() {
   document.querySelector("#overlay").hidden = true;
   document.querySelector(".app-shell").inert = false;
   lastFocus?.focus?.();
+}
+function requireTypedConfirmation(title, description, onConfirm, details = {}) {
+  document.querySelector("#dialog-kicker").textContent = state.lang === "bn" ? "নিরাপত্তা নিশ্চিতকরণ" : "SECURITY CONFIRMATION";
+  document.querySelector("#dialog-title").textContent = title;
+  document.querySelector("#dialog-body").innerHTML = `<p class="helper">${esc(description)}</p><form id="confirm-action-form" class="setting-form"><div class="field"><label for="confirm-word">${state.lang === "bn" ? "চালিয়ে যেতে CONFIRM লিখুন" : "Type CONFIRM exactly to continue"}</label><input class="field-input" id="confirm-word" name="confirmWord" autocomplete="off" required></div><div class="form-actions"><button type="button" class="btn" id="confirm-cancel">${t("cancel")}</button><button type="submit" class="btn btn-danger">${state.lang === "bn" ? "নিশ্চিত করুন" : "Confirm"}</button></div></form>`;
+  openOverlay();
+  document.querySelector("#confirm-cancel").onclick = closeDialog;
+  document.querySelector("#confirm-action-form").onsubmit = (event) => {
+    event.preventDefault();
+    if (new FormData(event.currentTarget).get("confirmWord") !== "CONFIRM") {
+      addActivity("Failed confirmation attempt", { actionType: "failed_confirmation", memberId: details.memberId, account: details.account, transactionId: details.transactionId });
+      save();
+      toast(state.lang === "bn" ? "সঠিক শব্দ CONFIRM লিখুন" : "Confirmation failed. Type CONFIRM exactly.", true);
+      event.currentTarget.reset();
+      document.querySelector("#confirm-word").focus();
+      return;
+    }
+    closeDialog();
+    onConfirm();
+  };
 }
 function toast(msg, error = false) {
   const el = document.createElement("div");
@@ -891,18 +937,16 @@ function submitEntry(e) {
       };
       if (!m.name || !m.account) throw Error("Required fields missing");
       state.data.members.unshift(m);
+      addActivity(`${t("memberCreated")} · ${m.name}`, { actionType: "member_registration", memberId: m.id, account: m.account, next: { name: m.name, account: m.account, phone: m.phone } });
       if (d.initial && Number(d.initial) > 0)
         tx = postTransaction({
           memberId: m.id,
           type: "deposit",
-          amount: amountPaisa(d.initial),
+          amount: amountYen(d.initial),
           date: d.joined,
           notes: state.lang === "bn" ? "প্রাথমিক জমা" : "Initial deposit",
         });
-      else {
-        addActivity(`${t("memberCreated")} · ${m.name}`);
-        save();
-      }
+      else save();
       state.memberId = m.id;
       state.page = "profile";
     } else if (form.dataset.action === "repayment") {
@@ -912,7 +956,7 @@ function submitEntry(e) {
         memberId: loan.memberId,
         loanId: loan.id,
         type: "repayment",
-        amount: amountPaisa(d.amount),
+        amount: amountYen(d.amount),
         date: d.date,
         notes: d.notes,
       });
@@ -921,13 +965,13 @@ function submitEntry(e) {
       const m = member(d.memberId);
       if (type === "disbursement") {
         if (!m.eligible) throw Error(t("notEligible"));
-        if (amountPaisa(d.amount) > cashBalance())
+        if (amountYen(d.amount) > cashBalance())
           throw Error(t("insufficient"));
         if (
           !confirm(
             state.lang === "bn"
-              ? `${m.name} কে ${money(amountPaisa(d.amount))} সুদমুক্ত ঋণ বিতরণ করবেন?`
-              : `Disburse an interest-free loan of ${money(amountPaisa(d.amount))} to ${m.name}?`,
+              ? `${m.name} কে ${money(amountYen(d.amount))} সুদমুক্ত ঋণ বিতরণ করবেন?`
+              : `Disburse an interest-free loan of ${money(amountYen(d.amount))} to ${m.name}?`,
           )
         ) {
           form.dataset.busy = "";
@@ -936,9 +980,9 @@ function submitEntry(e) {
         const loan = {
           id: uid("LN"),
           memberId: m.id,
-          original: amountPaisa(d.amount),
+          original: amountYen(d.amount),
           repaid: 0,
-          remaining: amountPaisa(d.amount),
+          remaining: amountYen(d.amount),
           purpose: d.purpose,
           date: d.date,
           expected: d.expected,
@@ -958,7 +1002,7 @@ function submitEntry(e) {
         tx = postTransaction({
           memberId: m.id,
           type,
-          amount: amountPaisa(d.amount),
+          amount: amountYen(d.amount),
           date: d.date,
           notes: [d.payment, d.notes].filter(Boolean).join(" · "),
         });
@@ -977,20 +1021,69 @@ function showReceipt(id) {
   const x = state.data.transactions.find((tx) => tx.id === id);
   if (!x) return;
   const m = member(x.memberId);
-  document.querySelector("#dialog-kicker").textContent =
-    t("receiptTitle").toUpperCase();
+  addActivity(`Receipt generated · ${x.receipt}`, { actionType: "receipt_generation", memberId: x.memberId, account: m?.account, transactionId: x.id });
+  save();
+  document.querySelector("#dialog-kicker").textContent = t("receiptTitle").toUpperCase();
   document.querySelector("#dialog-title").textContent = t("receiptTitle");
   document.querySelector("#dialog-body").innerHTML =
-    `<article class="receipt"><div class="receipt-brand"><div><h3>${esc(state.data.settings.society || t("namePlaceholder"))}</h3><small>${esc([state.data.settings.address, state.data.settings.phone].filter(Boolean).join(" · ") || t("contactPlaceholder"))}</small></div><strong>${esc(x.receipt)}</strong></div><div class="receipt-amount"><small>${typeLabel(x.type)}</small><strong>${money(x.amount)}</strong><small>BDT · ${dateFmt(x.date)}</small></div><div class="receipt-details"><div><span>${t("transactionId")}</span><strong>${esc(x.id)}</strong></div><div><span>${t("member")}</span><strong>${esc(m?.name || "")}</strong></div><div><span>${t("account")}</span><strong>${esc(m?.account || "")}</strong></div><div><span>${t("dateTime")}</span><strong>${new Intl.DateTimeFormat(state.lang === "bn" ? "bn-BD" : "en-BD", { dateStyle: "medium", timeStyle: "short" }).format(new Date(x.createdAt))}</strong></div>${x.previousBalance !== null ? `<div><span>${t("previousBalance")}</span><strong>${money(x.previousBalance)}</strong></div><div><span>${t("newBalance")}</span><strong>${money(x.newBalance)}</strong></div>` : ""}<div><span>${t("notes")}</span><strong>${esc(x.notes || "—")}</strong></div><div><span>${t("authorized")}</span><strong>${esc(state.data.settings.authorized || "—")}</strong></div></div><div class="notice warning">${state.lang === "bn" ? "স্থানীয় রসিদ · এই ব্রাউজারের রেকর্ড অনুযায়ী" : "Local receipt · based on this browser's records"}<br>${esc(x.verificationId)}</div></article><div class="form-actions receipt-actions"><button class="btn" id="receipt-verify">${t("verify")}</button><button class="btn" id="receipt-close">${t("cancel")}</button><button class="btn btn-primary" id="receipt-print">${t("print")}</button></div>`;
+    `<article class="receipt" id="receipt-printable"><header class="receipt-brand"><div class="receipt-logo" aria-hidden="true">N</div><div><h3>${esc(state.data.settings.society || "Nippon Unity Cooperative Society")}</h3><small>${esc([state.data.settings.address, state.data.settings.phone].filter(Boolean).join(" · "))}</small></div><div class="receipt-identifiers"><span>${state.lang === "bn" ? "রসিদ নম্বর" : "RECEIPT NO."}</span><strong>${esc(x.receipt)}</strong></div></header><div class="receipt-amount"><small>${typeLabel(x.type)}${x.voided ? ` · ${state.lang === "bn" ? "বাতিল" : "VOIDED"}` : ""}</small><strong>${money(x.amount)}</strong><small>JPY · ${dateFmt(x.date)}</small></div><div class="receipt-details"><div><span>${t("transactionId")}</span><strong>${esc(x.id)}</strong></div><div><span>${t("member")}</span><strong>${esc(m?.name || "")}</strong></div><div><span>${t("account")}</span><strong>${esc(m?.account || "")}</strong></div><div><span>${t("dateTime")}</span><strong>${new Intl.DateTimeFormat(state.lang === "bn" ? "bn-BD" : "en-GB", { timeZone: "Asia/Tokyo", dateStyle: "medium", timeStyle: "medium" }).format(new Date(x.createdAt))} JST</strong></div>${x.previousBalance !== null ? `<div><span>${t("previousBalance")}</span><strong>${money(x.previousBalance)}</strong></div><div><span>${t("newBalance")}</span><strong>${money(x.newBalance)}</strong></div>` : ""}<div><span>${t("notes")}</span><strong>${esc(x.notes || "—")}</strong></div><div><span>${t("authorized")}</span><strong>${esc(state.data.settings.authorized || "—")}</strong></div></div><footer class="receipt-footer"><div><small>${state.lang === "bn" ? "যাচাই কোড" : "VERIFICATION CODE"}</small><strong>${esc(x.verificationId)}</strong></div><div id="receipt-qr" role="img" aria-label="Receipt verification QR code"></div></footer></article><div class="form-actions receipt-actions"><button class="btn" id="receipt-verify">${t("verify")}</button><button class="btn" id="receipt-close">${t("cancel")}</button><button class="btn" data-download-jpg>${state.lang === "bn" ? "JPG ডাউনলোড" : "Download JPG"}</button><button class="btn" data-download-pdf>${state.lang === "bn" ? "PDF ডাউনলোড" : "Download PDF"}</button><button class="btn" data-print-receipt>${state.lang === "bn" ? "প্রিন্ট" : "Print"}</button></div>`;
   openOverlay();
+  if (window.QRCode) new QRCode(document.querySelector("#receipt-qr"), JSON.stringify({ receipt: x.receipt, transactionId: x.id, verificationId: x.verificationId, amountJPY: x.amount }), { width: 124, height: 124, colorDark: "#17364b", colorLight: "#ffffff", correctLevel: QRCode.CorrectLevel.M });
   document.querySelector("#receipt-close").onclick = closeDialog;
-  document.querySelector("#receipt-print").onclick = () => window.print();
-  document.querySelector("#receipt-verify").onclick = () => {
-    closeDialog();
-    state.page = "verification";
-    render();
-    verifyLocal(x.receipt);
-  };
+  document.querySelector("[data-download-jpg]").onclick = downloadReceiptJpg;
+  document.querySelector("[data-download-pdf]").onclick = () => downloadReceiptPdf(x);
+  document.querySelector("[data-print-receipt]").onclick = () => { addActivity("Receipt print requested", { actionType: "receipt_print", memberId: x.memberId, account: m?.account, transactionId: x.id }); save(); window.print(); };
+  document.querySelector("#receipt-verify").onclick = () => { closeDialog(); state.page = "verification"; render(); verifyLocal(x.receipt); };
+}
+async function downloadReceiptPdf(transaction) {
+  const receipt = document.querySelector("#receipt-printable");
+  const jsPDF = window.jspdf?.jsPDF;
+  if (!receipt || !window.html2canvas || !jsPDF) { toast(state.lang === "bn" ? "PDF জেনারেটর লোড হয়নি; Print ব্যবহার করুন" : "PDF export is unavailable. Use Print to save this receipt as PDF.", true); return; }
+  try {
+    const canvas = await window.html2canvas(receipt, { scale: 3, backgroundColor: "#ffffff", useCORS: true });
+    const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+    const width = 180;
+    const height = canvas.height * width / canvas.width;
+    pdf.addImage(canvas.toDataURL("image/jpeg", 0.98), "JPEG", (210 - width) / 2, 15, width, height, undefined, "FAST");
+    pdf.save(`receipt-${transaction.receipt}.pdf`);
+    addActivity("Receipt PDF downloaded", { actionType: "receipt_download", memberId: transaction.memberId, account: member(transaction.memberId)?.account, transactionId: transaction.id });
+    save();
+  } catch { toast(state.lang === "bn" ? "PDF তৈরি করা যায়নি" : "Could not create the PDF receipt.", true); }
+}
+function downloadReceiptJpg() {
+  const receipt = document.querySelector("#receipt-printable");
+  if (!receipt) return;
+  if (!window.html2canvas) { toast(state.lang === "bn" ? "JPG রেন্ডারার লোড হয়নি" : "Receipt image renderer is unavailable. Use PDF / Print instead.", true); return; }
+  window.html2canvas(receipt, { scale: 3, backgroundColor: "#ffffff", useCORS: true }).then((canvas) => {
+    const link = document.createElement("a");
+    link.download = `receipt-${document.querySelector(".receipt-identifiers strong")?.textContent || "record"}.jpg`;
+    link.href = canvas.toDataURL("image/jpeg", 0.96);
+    link.click();
+    const txId = document.querySelector(".receipt-details strong")?.textContent || "";
+    addActivity("Receipt JPG downloaded", { actionType: "receipt_download", transactionId: txId }); save();
+  }).catch(() => toast(state.lang === "bn" ? "JPG তৈরি করা যায়নি" : "Could not create the JPG receipt.", true));
+}
+function downloadMemberStatement(memberId) {
+  const m = member(memberId);
+  if (!m) return;
+  const rows = state.data.transactions.filter((tx) => tx.memberId === m.id).sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || "").localeCompare(b.createdAt || ""));
+  const deposits = rows.filter((tx) => !tx.voided && tx.type === "deposit").reduce((sum, tx) => sum + tx.amount, 0);
+  const withdrawals = rows.filter((tx) => !tx.voided && tx.type === "withdrawal").reduce((sum, tx) => sum + tx.amount, 0);
+  const loanCredits = rows.filter((tx) => !tx.voided && tx.type === "disbursement").reduce((sum, tx) => sum + tx.amount, 0);
+  let balance = 0;
+  const tr = rows.map((tx) => {
+    const isCredit = ["deposit", "disbursement"].includes(tx.type);
+    if (!tx.voided) balance += isCredit ? tx.amount : tx.type === "withdrawal" ? -tx.amount : 0;
+    const description = `${tx.voided ? "VOIDED · " : ""}${tx.type === "disbursement" ? "Loan Disbursement Credit" : typeLabel(tx.type)}${tx.notes ? ` · ${tx.notes}` : ""}`;
+    return `<tr><td>${esc(dateFmt(tx.date))}</td><td>${esc(tx.id)}</td><td>${esc(tx.receipt)}</td><td>${esc(description)}</td><td>${!tx.voided && tx.type === "withdrawal" ? money(tx.amount) : "—"}</td><td>${!tx.voided && isCredit ? money(tx.amount) : "—"}</td><td>${money(balance)}</td></tr>`;
+  }).join("");
+  const generated = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Tokyo", dateStyle: "medium", timeStyle: "medium" }).format(new Date()) + " JST";
+  const win = window.open("", "_blank");
+  if (!win) { toast(state.lang === "bn" ? "পপ-আপ অনুমতি দিন" : "Allow the statement window to open, then try again.", true); return; }
+  win.opener = null;
+  win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Member Statement · ${esc(m.account)}</title><style>@page{size:A4;margin:18mm 14mm;@bottom-right{content:"Page " counter(page) " of " counter(pages);font:9px Arial,sans-serif;color:#627382}}*{box-sizing:border-box}body{font:12px/1.5 Arial,sans-serif;color:#17364b;margin:0}.head{display:flex;align-items:center;gap:14px;border-bottom:2px solid #17364b;padding-bottom:16px}.seal{display:grid;place-items:center;width:48px;height:48px;border-radius:50%;background:#17364b;color:white;font-size:24px;font-weight:bold}.head h1{font-size:19px;margin:0}.head p{margin:2px 0;color:#627382}.title{margin:20px 0 10px;font-size:18px}.facts{display:grid;grid-template-columns:1fr 1fr;gap:5px 20px;margin:12px 0 18px}.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0}.summary div{border:1px solid #dce5e9;border-radius:6px;padding:8px}.summary small{display:block;color:#627382;margin-bottom:2px}.summary strong{font-size:13px}.table{width:100%;border-collapse:collapse;font-size:10px}.table thead{display:table-header-group}.table th{background:#edf2f5;text-align:left}.table th,.table td{border-bottom:1px solid #dce5e9;padding:6px 5px;vertical-align:top}.table td:nth-child(5),.table td:nth-child(6),.table td:nth-child(7){white-space:nowrap;text-align:right}.closing{margin-top:18px;text-align:right;font-size:14px;font-weight:bold}.footer{margin-top:24px;padding-top:9px;border-top:1px solid #dce5e9;color:#627382;font-size:10px}@media print{tr{break-inside:avoid}}@media screen{body{max-width:900px;margin:28px auto;padding:0 20px}}</style></head><body><header class="head"><div class="seal">N</div><div><h1>${esc(state.data.settings.society || "Nippon Unity Cooperative Society")}</h1><p>${esc(state.data.settings.address || "—")} · ${esc(state.data.settings.phone || "—")}</p></div></header><h2 class="title">Member Savings Statement</h2><div class="facts"><span><b>Member:</b> ${esc(m.name)}</span><span><b>Account:</b> ${esc(m.account)}</span><span><b>Phone:</b> ${esc(m.phone || "—")}</span><span><b>Membership start:</b> ${esc(dateFmt(m.joined))}</span><span><b>Statement generated:</b> ${esc(generated)}</span></div><div class="summary"><div><small>Opening balance</small><strong>${money(0)}</strong></div><div><small>Total deposits</small><strong>${money(deposits)}</strong></div><div><small>Total withdrawals</small><strong>${money(withdrawals)}</strong></div><div><small>Loan disbursement credits</small><strong>${money(loanCredits)}</strong></div><div><small>Current savings balance</small><strong>${money(accountBalance(m.id))}</strong></div></div><table class="table"><thead><tr><th>Date</th><th>Transaction ID</th><th>Receipt No.</th><th>Description</th><th>Debit</th><th>Credit</th><th>Balance</th></tr></thead><tbody>${tr || `<tr><td colspan="7">No transactions recorded</td></tr>`}</tbody></table><div class="closing">Closing balance: ${money(accountBalance(m.id))}</div><div class="footer">All monetary values are whole Japanese Yen (JPY). This statement includes the complete local transaction history.</div><script>window.addEventListener('load',()=>setTimeout(()=>window.print(),250))<\/script></body></html>`);
+  win.document.close();
+  addActivity("Member statement downloaded", { actionType: "statement_download", memberId: m.id, account: m.account }); save();
 }
 function verifyLocal(receipt) {
   const result = document.querySelector("#verify-result");
@@ -1024,6 +1117,7 @@ function verifyLocal(receipt) {
       x.date === reconstructed.date &&
       x.notes === reconstructed.notes,
   );
+  addActivity(`Receipt verification ${valid ? "matched" : "failed"} · ${tx.receipt}`, { actionType: "receipt_verification", memberId: tx.memberId, account: member(tx.memberId)?.account, transactionId: tx.id }); save();
   result.innerHTML = `<div class="verification-box ${valid ? "verified" : "invalid"}"><strong>${valid ? (state.lang === "bn" ? "যাচাইকৃত মূল রসিদ" : "VERIFIED · Original receipt") : t("invalid")}</strong><p>${valid ? t("signatureWarning") : t("invalid")}</p><div class="receipt-details"><div><span>${t("receiptNumber")}</span><strong>${esc(tx.receipt)}</strong></div><div><span>${t("transactionId")}</span><strong>${esc(tx.id)}</strong></div><div><span>${t("member")}</span><strong>${esc(memberName(tx.memberId))}</strong></div><div><span>${t("amount")}</span><strong>${money(tx.amount)}</strong></div></div></div>`;
 }
 function bindPage() {
@@ -1049,10 +1143,9 @@ function bindPage() {
     (b) =>
       (b.onclick = () => {
         const m = member(b.dataset.eligibility);
+        const previous = m.eligible;
         m.eligible = !m.eligible;
-        addActivity(
-          `${m.name} · ${t(m.eligible ? "eligible" : "notEligible")}`,
-        );
+        addActivity(`${m.name} · ${t(m.eligible ? "eligible" : "notEligible")}`, { actionType: "member_update", memberId: m.id, account: m.account, previous: { eligible: previous }, next: { eligible: m.eligible } });
         save();
         render();
       }),
@@ -1061,8 +1154,9 @@ function bindPage() {
     (b) =>
       (b.onclick = () => {
         const m = member(b.dataset.active);
+        const previous = m.active;
         m.active = !m.active;
-        addActivity(`${m.name} · ${t(m.active ? "active" : "inactive")}`);
+        addActivity(`${m.name} · ${t(m.active ? "active" : "inactive")}`, { actionType: "member_update", memberId: m.id, account: m.account, previous: { active: previous }, next: { active: m.active } });
         save();
         render();
       }),
@@ -1091,6 +1185,14 @@ function bindPage() {
       state.filter = mf.value;
       render();
     };
+  const as = document.querySelector("#activity-search");
+  if (as) as.oninput = () => { state.activitySearch = as.value; render(); const next = document.querySelector("#activity-search"); next.focus(); next.setSelectionRange(next.value.length, next.value.length); };
+  const at = document.querySelector("#activity-type");
+  if (at) at.onchange = () => { state.activityType = at.value; render(); };
+  const af = document.querySelector("#activity-from");
+  if (af) af.onchange = () => { state.activityFrom = af.value; render(); };
+  const ato = document.querySelector("#activity-to");
+  if (ato) ato.onchange = () => { state.activityTo = ato.value; render(); };
   const ts = document.querySelector("#tx-search");
   if (ts)
     ts.oninput = () => {
@@ -1124,26 +1226,50 @@ function bindPage() {
           )),
     );
   const sf = document.querySelector("#settings-form");
-  if (sf)
-    sf.onsubmit = (e) => {
-      e.preventDefault();
-      state.data.settings = {
-        ...state.data.settings,
-        ...Object.fromEntries(new FormData(sf)),
-      };
-      save();
-      toast(t("saved"));
+  if (sf) sf.onsubmit = (e) => {
+    e.preventDefault();
+    const previous = { ...state.data.settings };
+    const next = { ...previous, ...Object.fromEntries(new FormData(sf)) };
+    const applySettings = () => {
+      state.data.settings = next;
+      addActivity(next.society !== previous.society ? "Society name and settings updated" : "Society settings updated", { actionType: next.society !== previous.society ? "society_name_change" : "settings_update", previous: { society: previous.society, address: previous.address, phone: previous.phone }, next: { society: next.society, address: next.address, phone: next.phone } });
+      save(); render(); toast(t("saved"));
     };
-  const reset = document.querySelector("#reset-data");
-  if (reset)
-    reset.onclick = () => {
-      if (confirm(t("resetConfirm"))) {
-        state.data = seed();
-        save();
-        render();
-        toast(t("saved"));
-      }
-    };
+    if (previous.society && next.society.trim() !== previous.society) {
+      requireTypedConfirmation(state.lang === "bn" ? "সমিতির নাম পরিবর্তন" : "Change society name", `${previous.society} → ${next.society}`, applySettings);
+    } else applySettings();
+  };
+  document.querySelectorAll("[data-delete-member]").forEach((button) => button.onclick = () => {
+    const m = member(button.dataset.deleteMember);
+    if (!m) return;
+    requireTypedConfirmation(state.lang === "bn" ? "সদস্য রেকর্ড মুছুন" : "Delete member record", `${m.name} · ${m.account}`, () => {
+      const previous = { name: m.name, active: m.active, deletedAt: m.deletedAt || null };
+      const hasFinancialHistory = state.data.transactions.some((tx) => tx.memberId === m.id) || state.data.loans.some((loan) => loan.memberId === m.id);
+      if (hasFinancialHistory) { m.deletedAt = now(); m.active = false; }
+      else state.data.members = state.data.members.filter((entry) => entry.id !== m.id);
+      addActivity(`${hasFinancialHistory ? "Member archived to preserve linked financial history" : "Member record deleted"}: ${m.name}`, { actionType: "record_deletion", memberId: m.id, account: m.account, previous, next: { deletedAt: m.deletedAt || null, archived: hasFinancialHistory }, memberName: m.name });
+      save(); state.page = "members"; render(); toast(t("saved"));
+    }, { memberId: m.id, account: m.account });
+  });
+  document.querySelectorAll("[data-void]").forEach((button) => button.onclick = () => {
+    const tx = state.data.transactions.find((entry) => entry.id === button.dataset.void);
+    if (!tx || tx.voided) return;
+    const linkedLoan = tx.loanId ? state.data.loans.find((loan) => loan.id === tx.loanId) : null;
+    const unsafeDisbursement = tx.type === "disbursement" && (accountBalance(tx.memberId) < tx.amount || (linkedLoan && linkedLoan.repaid > 0));
+    const unsafeDeposit = tx.type === "deposit" && (accountBalance(tx.memberId) < tx.amount || cashBalance() < tx.amount);
+    if (unsafeDisbursement || unsafeDeposit) {
+      toast(state.lang === "bn" ? "এই লেনদেন নিরাপদে বাতিল করা যাবে না; সংশ্লিষ্ট সঞ্চয় বা পরিশোধ পরিবর্তিত হয়েছে" : "This transaction cannot be safely reversed because its savings balance has already been used or repaid.", true);
+      return;
+    }
+    requireTypedConfirmation(state.lang === "bn" ? "লেনদেন বাতিল করুন" : "Void financial transaction", `${tx.id} · ${money(tx.amount)} · ${memberName(tx.memberId)}`, () => {
+      tx.voided = true; tx.voidedAt = now(); tx.voidReason = "Admin-confirmed reversal";
+      if (tx.type === "disbursement" && linkedLoan) linkedLoan.voided = true;
+      if (tx.type === "repayment" && linkedLoan) { linkedLoan.repaid = Math.max(0, linkedLoan.repaid - tx.amount); linkedLoan.remaining = linkedLoan.original - linkedLoan.repaid; linkedLoan.status = linkedLoan.remaining ? "active" : "completed"; }
+      addActivity(`Financial transaction reversed: ${tx.id} · ${money(tx.amount)}`, { actionType: "transaction_reversal", memberId: tx.memberId, account: member(tx.memberId)?.account, transactionId: tx.id, previous: { type: tx.type, amount: tx.amount }, next: { voided: true } });
+      save(); render(); toast(t("saved"));
+    }, { memberId: tx.memberId, account: member(tx.memberId)?.account, transactionId: tx.id });
+  });
+  document.querySelectorAll("[data-statement]").forEach((button) => button.onclick = () => downloadMemberStatement(button.dataset.statement));
   const csv = document.querySelector("#export-csv");
   if (csv) csv.onclick = exportCsv;
 }
@@ -1164,7 +1290,7 @@ function exportCsv() {
       memberName(x.memberId),
       member(x.memberId)?.account || "",
       typeLabel(x.type),
-      (x.amount / 100).toFixed(2),
+      x.amount,
       x.notes || "",
     ]),
   ];
@@ -1182,6 +1308,7 @@ function exportCsv() {
   a.download = "samabaya-transactions.csv";
   a.click();
   URL.revokeObjectURL(a.href);
+  addActivity("Transaction report CSV downloaded", { actionType: "statement_download" }); save();
 }
 document.addEventListener("click", (e) => {
   const navButton = e.target.closest("[data-page]");
@@ -1232,6 +1359,7 @@ document.addEventListener("keydown", (e) => {
   closeSidebar();
 });
 state.data = load();
+save();
 {
   const h = location.hash.slice(1);
   if (pageKeys.includes(h)) state.page = h;
