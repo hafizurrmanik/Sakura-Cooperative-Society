@@ -582,7 +582,7 @@ function membersPage() {
       (state.filter === "all" ||
         (state.filter === "active" ? m.active : !m.active)),
   );
-  return `${heading(t("memberList"), `${state.data.members.length} ${t("totalMembers")}`, `<button class="btn btn-primary" data-action="member">＋ ${t("addMember")}</button>`)}${metrics(
+  return `${heading(t("memberList"), `${state.data.members.length} ${t("totalMembers")}`, `<button class="btn btn-primary" data-action="member">${t("addMember")}</button>`)}${metrics(
     [
       [t("totalMembers"), state.data.members.length, "♧", t("memberList")],
       [
@@ -720,7 +720,7 @@ function setupNotice() {
   if (!state.data.members.length)
     steps.push(bn ? "প্রথম সদস্য নিবন্ধন করুন" : "Register the first member");
   if (!steps.length) return "";
-  return `<section class="panel setup-panel"><h2>${bn ? "শুরু করার ধাপ" : "Getting started"}</h2><ol>${steps.map((x) => `<li>${x}</li>`).join("")}</ol><button class="btn btn-primary" data-page="settings">${t("settings")}</button> <button class="btn" data-action="member">＋ ${t("addMember")}</button></section>`;
+  return `<section class="panel setup-panel"><h2>${bn ? "শুরু করার ধাপ" : "Getting started"}</h2><ol>${steps.map((x) => `<li>${x}</li>`).join("")}</ol><button class="btn btn-primary" data-page="settings">${t("settings")}</button> <button class="btn" data-action="member">${t("addMember")}</button></section>`;
 }
 function render() {
   renderNav();
