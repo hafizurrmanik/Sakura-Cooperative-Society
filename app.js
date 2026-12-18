@@ -384,8 +384,8 @@ function member(id) {
 }
 function accountBalance(id) {
   return state.data.transactions
-    .filter((x) => !x.voided && x.memberId === id && ["deposit", "withdrawal", "disbursement"].includes(x.type))
-    .reduce((b, x) => b + (["deposit", "disbursement"].includes(x.type) ? x.amount : -x.amount), 0);
+    .filter((x) => !x.voided && x.memberId === id && ["deposit", "withdrawal"].includes(x.type))
+    .reduce((b, x) => b + (x.type === "deposit" ? x.amount : -x.amount), 0);
 }
 function cashBalance() {
   return state.data.transactions.reduce((b, x) => b + (!x.voided ? ({ deposit: x.amount, withdrawal: -x.amount, disbursement: -x.amount, repayment: x.amount }[x.type] || 0) : 0), 0);
@@ -445,10 +445,10 @@ function postTransaction({
     date,
     createdAt: now(),
     loanId,
-    previousBalance: ["deposit", "withdrawal", "disbursement"].includes(type)
+    previousBalance: ["deposit", "withdrawal"].includes(type)
       ? accountBalance(memberId)
       : null,
-    newBalance: ["deposit", "withdrawal", "disbursement"].includes(type)
+    newBalance: ["deposit", "withdrawal"].includes(type)
       ? accountBalance(memberId) + (type === "withdrawal" ? -amount : amount)
       : null,
   };
